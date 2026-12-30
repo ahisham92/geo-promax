@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { runChecks } from "../geopromax_app/static/engine/verify.js";
 import { complete, checks, resultChecks, TEMPLATES, PRESET_KEYS, LOAD_TYPES, STRUCTURES, layerFrom, loadFrom, padGrid, describeLoad } from "../geopromax_app/static/engine/project.js";
 import { computePoint, solvePoint, settlementAt, settlementGrid, stressSection, timeCurve, stagesOf, timeFactor, foundationSummary, betweenFoundations, timeTo, voidRatioChange } from "../geopromax_app/static/engine/settlement.js";
+import { profileAt, weights } from "../geopromax_app/static/engine/ground.js";
+import { readCpt, layersFromCpt } from "../geopromax_app/static/engine/cpt.js";
+import { liquefactionAt, CONE, BLOWS } from "../geopromax_app/static/engine/liquefaction.js";
+import { readDxf, placeShapes } from "../geopromax_app/static/engine/dxf.js";
 import { extents, outline, loadToRects, checkPoints, loadForce, buildRects, deltaSigma } from "../geopromax_app/static/engine/stress.js";
 
 for (const c of runChecks()) {
@@ -515,4 +519,134 @@ test("sensitivity: widest first, stiffer soil settles less, more load settles mo
   for (let i = 1; i < rows.length; i++) assert.ok(Math.abs(rows[i].high - rows[i].low) <= Math.abs(rows[i - 1].high - rows[i - 1].low) + 1e-12);
   const load = rows.find((x) => /^Load/.test(x.name)), E = rows.find((x) => /^Stiffness/.test(x.name));
   assert.ok(load.low < base && load.high > base && E.low > base && E.high < base);
+});
+
+// ---- boreholes, cone tests, earthquakes and drawings (0.8)
+
+const flat = (extra = {}) => complete({ template: "blank", ...extra });
+
+test("layers slope linearly between boreholes and stay flat past them", () => {
+  const holes = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 10, y: 10 }, { x: 0, y: 10 }];
+  const plane = (x, y) => 2 + 0.3 * x + 0.1 * y;
+  const p = flat({ boreholes: holes });
+  p.layers[0].bh = holes.map((h) => plane(h.x, h.y));
+  for (const [x, y] of [[0, 0], [5, 5], [2, 7], [9, 1], [10, 4]]) assert.ok(Math.abs(profileAt(p, x, y)[0].thickness - plane(x, y)) < 1e-9, `${x}, ${y}`);
+  assert.ok(Math.abs(profileAt(p, -50, 5)[0].thickness - plane(0, 5)) < 1e-9);
+  assert.equal(profileAt(p, 3, 3)[1].thickness, p.layers[1].thickness); // blank: the layer's own
+  // a grid of boreholes on a plane, in a line, and one alone
+  const grid = Array.from({ length: 12 }, (_, i) => ({ x: (i % 4) * 7, y: Math.floor(i / 4) * 5 }));
+  for (let i = 0; i < 40; i++) { const x = (i * 7.3) % 21, y = (i * 3.1) % 10, w = weights(grid, x, y); assert.ok(Math.abs(w.reduce((a, [k, v]) => a + v * plane(grid[k].x, grid[k].y), 0) - plane(x, y)) < 1e-9); }
+  const line = weights([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 4, y: 0 }], 7, 30);
+  assert.ok(Math.abs(line.reduce((a, [k, v]) => a + v * [0, 10, 4][k], 0) - 7) < 1e-9);
+  assert.deepEqual(weights([{ x: 3, y: 3 }], 50, 50), [[0, 1]]);
+});
+
+test("boreholes that all say the same give the answer without boreholes", () => {
+  for (const key of ["foundation", "piles", "preload"]) {
+    const a = complete({ template: key }), b = complete({ template: key, boreholes: [{ x: -9, y: 0 }, { x: 8, y: 3 }, { x: 1, y: 12 }] });
+    const A = foundationSummary(a, a.life), B = foundationSummary(b, b.life);
+    A.forEach((f, i) => { assert.ok(Math.abs(f.governing - B[i].governing) < 1e-9, key); assert.ok(Math.abs(f.tilt - B[i].tilt) < 1e-9, key); });
+    bearingAll(a).forEach((f, i) => assert.ok(Math.abs(f.fos - bearingAll(b)[i].fos) < 1e-9, key));
+  }
+});
+
+test("a raft leans towards the thicker clay, and a layer can end", () => {
+  const p = complete({ template: "boreholes" });
+  const at = (x) => settlementAt(solvePoint(p, x, 0), p.life).total;
+  assert.ok(at(10) > at(-10) * 1.1);
+  p.layers[1].bh = [0, 8, 9, 0];
+  assert.ok(Number.isFinite(at(-20)) && at(-20) >= 0);
+  assert.ok(bearingAll(p)[0].checked);
+  assert.equal(checks(p).filter((c) => c.level === "critical").length, 0);
+});
+
+// a made-up sounding: sand to 5 m, clay to 10 m, sand to 15 m
+const cone = () => { const out = []; for (let z = 0.02; z <= 15; z += 0.02) out.push(z < 5 || z > 10 ? [z, 10, 0.05, 0.02] : [z, 0.6, 0.02, 0.25]); return out; };
+const csvOf = (rows, sep = ",") => ["Depth (m),qc (MPa),fs (kPa),u2 (kPa)", ...rows.map(([z, q, f, u]) => [z.toFixed(2), q, f * 1000, u * 1000].join(","))].join("\n").replaceAll(",", sep);
+
+test("a sounding reads the same from CSV, GEF, AGS and a sheet", () => {
+  const rows = cone(), same = (c, name) => {
+    assert.ok(Math.abs(c.rows.at(-1)[0] - 15) < 0.1, name);
+    const mid = c.rows.find((r) => r[0] > 7), top = c.rows.find((r) => r[0] > 2);
+    for (const [got, want] of [[mid, [0.6, 20, 250]], [top, [10, 50, 20]]]) want.forEach((v, i) => assert.ok(Math.abs(got[i + 1] - v) < 1e-6 * v + 1e-6, `${name}: ${got}`));
+  };
+  same(readCpt("a.csv", csvOf(rows))[0], "csv");
+  same(readCpt("a.txt", csvOf(rows, "\t"))[0], "tabs");
+  same(readCpt("a.csv", csvOf(rows).replaceAll(",", ";").replaceAll(".", ","))[0], "decimal commas");
+  same(readCpt("a.xlsx", [{ name: "S", rows: [["Site", "X"], ["Depth", "qc", "fs", "u2"], ["m", "MPa", "MPa", "MPa"], ...rows.map((r) => r.map(String))] }])[0], "sheet");
+  const gef = `#GEFID= 1, 1, 0\n#COLUMN= 5\n#COLUMNINFO= 1, m, sondeerlengte, 1\n#COLUMNINFO= 2, MPa, conusweerstand, 2\n#COLUMNINFO= 3, MPa, wrijving, 3\n#COLUMNINFO= 4, MPa, waterspanning, 6\n#COLUMNINFO= 5, m, diepte, 11\n#COLUMNVOID= 2, -1\n#COLUMNSEPARATOR= ;\n#RECORDSEPARATOR= !\n#TESTID= DKM-1\n#XYID= 31000, 120000.5, 480000.5\n#EOH=\n`
+    + rows.map(([z, q, f, u]) => `${(z + 1).toFixed(2)};${q};${f};${u};${z.toFixed(2)};!`).join("\n") + "\n16.0;-1;0.1;0;15.5;!";
+  const g = readCpt("b.gef", gef)[0];
+  same(g, "gef"); assert.equal(g.name, "DKM-1"); assert.equal(g.x, 0); assert.ok(g.notes.some((n) => n.includes("map coordinates")));
+  const q = (a) => a.map((v) => `"${v}"`).join(",");
+  const ags = [q(["GROUP", "LOCA"]), q(["HEADING", "LOCA_ID", "LOCA_LOCX", "LOCA_LOCY"]), q(["UNIT", "", "m", "m"]), q(["DATA", "C1", 12, 5]), "", q(["GROUP", "SCPT"]), q(["HEADING", "LOCA_ID", "SCPG_TESN", "SCPT_DPTH", "SCPT_RES", "SCPT_FRES", "SCPT_PWP2"]), q(["UNIT", "", "", "m", "MPa", "MPa", "MPa"]), ...rows.map((r) => q(["DATA", "C1", "1", ...r])), ...rows.map((r) => q(["DATA", "C2", "1", ...r]))].join("\r\n");
+  const a = readCpt("c.ags", ags);
+  assert.equal(a.length, 2); same(a[0], "ags"); assert.deepEqual([a[0].x, a[0].y], [12, 5]);
+  assert.throws(() => readCpt("x.csv", "Depth,qc\n1,2\n2,3\n3,3\n4,3\n5,3\n6,3"), /sleeve friction/);
+  assert.throws(() => readCpt("x.csv", "hello"), /no table/);
+});
+
+test("a sounding becomes the layers it went through", () => {
+  const c = readCpt("a.csv", csvOf(cone()))[0], l = layersFromCpt(c, 2);
+  // the same cone resistance deeper down is a looser sand, so sand may come as more than one layer
+  const clay = l.findIndex((x) => x.consolidating), above = l.slice(0, clay).reduce((a, x) => a + x.thickness, 0);
+  assert.equal(l.filter((x) => x.consolidating).length, 1);
+  assert.ok(Math.abs(above - 5) < 0.15 && Math.abs(l[clay].thickness - 5) < 0.15);
+  assert.ok(l[clay].su > 30 && l[clay].su < 45, `su ${l[clay].su}`);
+  assert.ok(l[0].phi >= 36 && l[0].phi <= 44 && l[0].E > 20000 && l[0].E < 80000, `${l[0].phi} ${l[0].E}`);
+  const p = complete({ template: "blank", layers: l, cpts: [c] });
+  assert.equal(p.cpts[0].rows.length, c.rows.length);
+  assert.ok(settlementAt(solvePoint(p, 0, 0), 50).total > 0);
+});
+
+test("loose sand under water liquefies, dense sand, clay and dry sand do not", () => {
+  const mk = (N, extra = {}, water = 1) => complete({ template: "blank", waterTable: water, layers: [{ ...layerFrom("sand", 10), N, ...extra }], quake: { on: true, M: 7.5, amax: 0.3 } });
+  const a = liquefactionAt(mk(8), 0, 0), b = liquefactionAt(mk(45), 0, 0);
+  assert.ok(a.worst.FS < 0.6 && a.s > 0.15 && a.s < 0.5 && a.lpi > 15, JSON.stringify([a.worst, a.s, a.lpi]));
+  assert.ok(b.worst.FS > 1.5 && b.s < 0.005);
+  assert.equal(liquefactionAt(mk(8, { consolidating: true }), 0, 0).s, 0);
+  assert.equal(liquefactionAt(mk(8, {}, 20), 0, 0).s, 0);
+  assert.deepEqual(liquefactionAt(mk(null), 0, 0).missing, ["Medium dense sand"]);
+  assert.ok(liquefactionAt(mk(15, { FC: 35 }), 0, 0).s < liquefactionAt(mk(15), 0, 0).s);
+  // the example settles in its earthquake and stays within its limit
+  const p = complete({ template: "quake" }), L = liquefactionAt(p, 0, 0), f = Math.max(...foundationSummary(p, p.life).map((x) => x.governing));
+  assert.ok(L.s > 0.01 && (L.s + f) * 1000 < p.limits.total, `${L.s} + ${f}`);
+});
+
+test("cone and blow-count strains tell the same story for the same density", () => {
+  for (const n of [8, 12, 16, 20, 25]) {
+    const q = ((Math.sqrt(n / 46) + 1.063) / 0.478) ** (1 / 0.264);
+    assert.ok(Math.abs(CONE.limit(q) - BLOWS.limit(n)) < 0.002);
+    assert.ok(Math.abs(CONE.fa(q) - BLOWS.fa(n)) < 0.01);
+    assert.ok(Math.abs(CONE.crr(q) / BLOWS.crr(n) - 1) < 0.16);
+  }
+});
+
+const dxf = (ents, blocks = "", unit = 4) => ["0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", unit, "0", "ENDSEC", "0", "SECTION", "2", "BLOCKS", ...[].concat(blocks || []), "0", "ENDSEC", "0", "SECTION", "2", "ENTITIES", ...ents.flat(), "0", "ENDSEC", "0", "EOF"].join("\r\n");
+const lw = (layer, pts, extra = []) => [0, "LWPOLYLINE", 8, layer, 90, pts.length, 70, 1, ...extra, ...pts.flatMap(([x, y, b]) => [10, x, 20, y, ...(b ? [42, b] : [])])];
+
+test("a drawing's outlines come in with their size, turn and place", () => {
+  const c = Math.cos(Math.PI / 6), s = Math.sin(Math.PI / 6), turn = ([x, y]) => [20000 + x * c - y * s, 5000 + x * s + y * c];
+  const line = (a, b) => [0, "LINE", 8, "WALLS", 10, a[0], 20, a[1], 11, b[0], 21, b[1]];
+  const d = readDxf(dxf([
+    lw("FOOT", [[0, 0], [2000, 0], [2000, 3000], [0, 3000]]), lw("FOOT", [[0, 0], [2000, 0], [2000, 3000], [0, 3000]]),
+    lw("FOOT", [[-1500, -500], [1500, -500], [1500, 500], [-1500, 500]].map(turn)),
+    [0, "CIRCLE", 8, "TANK", 10, 9000, 20, 9000, 40, 4000],
+    line([0, 0], [6000, 0]), line([6000, 4000], [6000, 0]), line([6000, 4000], [3000, 7000]), line([3000, 7000], [0, 4000]), line([0, 0], [0, 4000]), line([90000, 0], [91000, 0]),
+    [0, "INSERT", 8, "PADS", 2, "PAD", 10, 30000, 20, 1000, 50, 90], [0, "TEXT", 8, "0", 10, 0, 20, 0, 1, "note"],
+    lw("ROUND", [[0, 0, 1], [2000, 0, 1]]),
+  ], [0, "BLOCK", 8, "0", 2, "PAD", 10, 0, 20, 0, ...lw("0", [[0, 0], [1000, 0], [1000, 2500], [0, 2500]]), 0, "ENDBLK"]));
+  assert.equal(d.unit, "mm");
+  assert.equal(d.left, 2);
+  const m = placeShapes(d.shapes, d.layers.map((l) => l.name), 0.001, false), on = (n) => m.filter((x) => x.layer === n);
+  assert.equal(on("FOOT").length, 2); // the one drawn twice counts once
+  assert.deepEqual([on("FOOT")[0].B, on("FOOT")[0].L, on("FOOT")[0].x, on("FOOT")[0].y, on("FOOT")[0].angle], [2, 3, 1, 1.5, 0]);
+  assert.deepEqual([on("FOOT")[1].B, on("FOOT")[1].L, on("FOOT")[1].x, on("FOOT")[1].y, on("FOOT")[1].angle], [3, 1, 20, 5, 30]);
+  assert.equal(on("TANK")[0].R, 4);
+  assert.equal(on("WALLS")[0].kind, "polygon"); assert.equal(on("WALLS")[0].pts.length, 5);
+  assert.deepEqual([on("PADS")[0].B, on("PADS")[0].L, on("PADS")[0].x, on("PADS")[0].y], [2.5, 1, 28.75, 1.5]);
+  const r = on("ROUND")[0].pts; assert.ok(Math.abs(Math.max(...r.map((q) => q[1])) - 1) < 1e-6 && Math.abs(Math.min(...r.map((q) => q[1])) + 1) < 1e-6);
+  const mid = placeShapes(d.shapes, ["FOOT"], 0.001, true); assert.ok(Math.abs(mid[0].x + mid[1].x) < 1e-6);
+  assert.throws(() => readDxf("AC1027xxxx"), /DWG/);
+  assert.throws(() => readDxf(dxf([[0, "TEXT", 8, "0", 1, "x"]])), /no closed outlines/);
 });
