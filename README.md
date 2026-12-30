@@ -11,7 +11,7 @@ It runs inside the Project_Management site at `/geopromax`. Pull the site and it
 | **Soil profile** | Any number of layers, each with unit weights above and below the water table, E (which can grow with depth) and ν, and, for clays, silts and organic soils, Cc, Cr, e0, OCR or POP (or mv from oedometer tests), cv, Cα and drainage through one face or both. 24 typical soils to start a layer from: clays and peat, silts and loess, sands and gravels, fills, residual soil and rocks. |
 | **Foundations and loads** | Pad footings (column load), strip footings (wall load per metre), rafts, buildings (storeys times a load per storey), circular tanks, ring foundations, any polygon, embankments and pile groups. Each has a founding depth, can be turned on the plan, be rigid or flexible, use gross or net pressure, and go on at its own time. A form lays out a whole grid of column footings in one go. |
 | **Pile groups** | Tomlinson's equivalent raft: at two thirds of the pile length with a 1 in 4 spread for friction piles, at the toes for end-bearing piles. |
-| **Stresses** | Boussinesq or Westergaard, from each foundation's founding level. Rectangles are solved exactly by the corner method (Newmark 1935); turned footings are solved exactly in their own axes; circles, rings, polygons and embankment slopes are split into strips of equal area. |
+| **Stresses** | Boussinesq, Westergaard or the 2 to 1 rule, from each foundation's founding level. Rectangles are solved exactly by the corner method (Newmark 1935); turned footings are solved exactly in their own axes; circles, rings, polygons and embankment slopes are split into strips of equal area. |
 | **Immediate settlement** | Δσ·h / M in every sub-layer, with the constrained modulus M = E(1−ν)/((1+ν)(1−2ν)). |
 | **Primary consolidation** | Cc and Cr about σ'p = OCR·σ'v0 + POP, or mv·Δσ·h, sub-layer by sub-layer. Unloading (an excavation heavier than the building) heaves along Cr. |
 | **Rate** | Terzaghi's one-dimensional theory per layer, with wick drains by Hansbo (1981) and Carrillo's rule. Each stage's extra settlement consolidates from the time it goes on. |
@@ -20,6 +20,12 @@ It runs inside the Project_Management site at `/geopromax`. Pull the site and it
 | **Pile capacity** | Shaft friction and end bearing of each pile through the layers (α·su and 9·su in clay; K·σ'v·tanδ and Nq·σ'v in sand, with the API RP 2A limits), for bored or driven piles; the group as the sum of its piles or as one block in clay; a safety factor against the load on the group. |
 | **Convergence** | Sub-layers are refined automatically until the settlement changes by less than 0.5%, at the query point and for every foundation by itself, with a cut at each founding level; the Checks tab says so. Inputs that cannot be solved, or that put the answer in doubt, are flagged. |
 | **Limits** | Pick what is being built (framed building on pads or a raft, masonry, steel shed, tall building, tank, silo, bridge, machine, crane, embankment) and the usual limits on settlement and tilt are set; type your own over them. Every foundation is checked on its own and against its neighbours, and the headline says whether the design is within the limits at the design life. Heave counts as well as settlement, a foundation built later is judged on what it settles from then on, and no verdict is given while an input cannot be solved. |
+| **Preloads and stages** | Every load has the time it goes on and, if it comes off again, the time it is removed. The clay remembers what it carried, so what is built next settles less. |
+| **Water level changes** | Lower or raise the water table at any time (dewatering, pumping): the ground settles or lifts everywhere on the plan, at the soil's own pace. |
+| **Ground improvement** | Stone columns through a layer (Priebe 1995), draining or not, as well as wick drains. |
+| **More soil behaviour** | Janbu's stress-dependent modulus, and collapse on wetting for loess and loose dry fills. |
+| **Sand tests** | Schmertmann (1978) from CPT and Burland and Burbidge (1985) from SPT, beside the elastic answer. |
+| **Sensitivity** | Which inputs the worst foundation's settlement depends on most, as a tornado chart. |
 | **CSI SAFE link** | Soil and structure solved in turn. Open the Soil Pressures table SAFE exports (the Excel file itself, a CSV, or pasted cells; SAFE 20 and later; any unit system, read from the table's own units row). GeoProMax turns the pressures into the load on the ground, works out the subgrade modulus under every part of the raft (pressure over settlement), bands them into a few soil properties and writes them out for SAFE in the units you choose. Run SAFE again, bring the new pressures in, and the panel shows how far the springs moved each round until they converge. If the soil or the loads change afterwards, the panel says that the springs have to go round again. Decimal commas are read. |
 | **Plan and section** | Total settlement over a grid at any time, with contours; a cross-section with the foundations at their depths, the piles, the stress bulbs and the settled ground. Heave is drawn in orange. Play either view through time with the time bar: both are drawn to the scale of the design life. |
 | **Report** | A printable report (save it as PDF), the foundations and the results at the query point as CSV, and the project as a JSON file. |
@@ -53,6 +59,10 @@ The **Verification** tab runs these checks in the browser, and CI runs the same 
 | SAFE loop against a rigid raft on springs | Converges in a few rounds to even settlement, with the load kept | within 10% evenness, load exact |
 | Bearing factors at φ = 30°, strip on clay, square footing on sand | Nq 18.40, Nc 30.14, Nγ 22.40 (Vesic); 5.14·su; hand calculation | within 0.5% |
 | One pile in clay and in sand, a group as a block | α·su and 9·su; K·σ'v·tanδ and Nq·σ'v by hand | within 0.5% |
+| Preload removed after full and after half consolidation, and reloaded | Hand calculation along Cc and Cr | within 0.2 mm |
+| Water lowered 3 m in sand | Hand calculation | exact |
+| 2 to 1 rule, Janbu's strain, Priebe's factor | Their formulas by hand | exact |
+| Schmertmann, Burland and Burbidge | A 2 m footing by hand | within 0.02 mm |
 | Rigid square footing | 0.80 of the flexible centre settlement (Bowles) | within 0.05 |
 
 ## Run it alone

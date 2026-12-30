@@ -29,7 +29,7 @@ test("every starting example is a design that meets its own limits", () => {
   for (const key of Object.keys(TEMPLATES)) {
     const p = complete({ template: key });
     const f = foundationSummary(p, p.life);
-    const worst = Math.max(...f.map((x) => x.governing)), tilt = Math.max(betweenFoundations(p, f).tilt, ...f.map((x) => x.tilt));
+    const worst = Math.max(...f.filter((x) => !x.gone).map((x) => x.governing)), tilt = Math.max(betweenFoundations(p, f).tilt, ...f.filter((x) => !x.gone).map((x) => x.tilt));
     assert.ok(worst * 1000 <= p.limits.total, `${key}: ${(worst * 1000).toFixed(0)} mm against ${p.limits.total}`);
     if (p.limits.tilt > 0) assert.ok(tilt <= 1 / p.limits.tilt, `${key}: tilt 1/${(1 / tilt).toFixed(0)} against 1/${p.limits.tilt}`);
   }
@@ -174,6 +174,8 @@ test("bad numbers never become NaN", () => {
 // ---------------------------------------------------------------- the SAFE link
 
 import { parseDelimited, readSafe, toCells, springs, round, zonesOf, exportTables, springsFile, compare } from "../geopromax_app/static/engine/ssi.js";
+import { schmertmann, burlandBurbidge, empiricalAll } from "../geopromax_app/static/engine/empirical.js";
+import { sensitivity } from "../geopromax_app/static/engine/settlement.js";
 import { readXlsx } from "../geopromax_app/static/engine/xlsx.js";
 import { deflateRawSync } from "node:zlib";
 
@@ -320,7 +322,7 @@ test("a raft from SAFE is a load like any other", () => {
 
 // ---------------------------------------------------------------- bearing capacity
 
-import { bearingCheck, bearingAll, netUltimate } from "../geopromax_app/static/engine/bearing.js";
+import { factorNeeded, bearingCheck, bearingAll, netUltimate } from "../geopromax_app/static/engine/bearing.js";
 
 test("bearing: water, depth and a soft layer below all count, and clays take the lower of drained and undrained", () => {
   const sand = (o = {}) => ({ ...layerFrom("sand", 20), ...o });
@@ -357,7 +359,7 @@ test("bearing: every kind of foundation gets an answer or a reason, and old proj
   // every starting example is safe in bearing
   for (const key of Object.keys(TEMPLATES)) {
     const p = complete({ template: key });
-    for (const b of bearingAll(p)) if (b && b.checked) assert.ok(b.fos >= (b.pile ? p.limits.fosPile : p.limits.fos), `${key}: ${b.fos}`);
+    for (const b of bearingAll(p)) if (b && b.checked) assert.ok(b.fos >= factorNeeded(b, p.limits), `${key}: ${b.fos}`);
   }
 });
 
@@ -472,4 +474,45 @@ test("decimal commas are read as decimals, and thousands as thousands", () => {
   const read = (t) => readSafe([{ name: "t", rows: parseDelimited(t) }]).points;
   assert.deepEqual(read("X;Y;Soil Pressure\nm;m;kN/m2\n0,5;0;-101,5\n1,5;0;-99,25"), [{ x: 0.5, y: 0, p: 101.5 }, { x: 1.5, y: 0, p: 99.25 }]);
   assert.deepEqual(read("X\tY\tSoil Pressure\nm\tm\tkN/m2\n0.5\t0\t1,015\n1.5\t0\t1,250"), [{ x: 0.5, y: 0, p: 1015 }, { x: 1.5, y: 0, p: 1250 }]);
+});
+
+test("a preload leaves less settlement for the building, and nothing jumps but the elastic part", () => {
+  const p = complete({ template: "preload" }), bare = complete({ template: "preload" });
+  bare.loads[0].on = false;
+  const f = foundationSummary(p, p.life);
+  assert.ok(f[0].gone && f[1].governing < 0.3 * foundationSummary(bare, bare.life)[1].governing);
+  const r = solvePoint(p, 0, 0);
+  for (const t of [1, 1.25]) assert.ok(Math.abs(settlementAt(r, t).primary - settlementAt(r, t * (1 - 1e-9)).primary) < 1e-3, `${t}`);
+});
+
+test("water that is lowered and let back up settles the ground and lifts it part of the way", () => {
+  const p = complete({ template: "blank", waterTable: 1, life: 100, layers: [layerFrom("softClay", 8)], loads: [], water: [{ t: 1, depth: 4 }, { t: 40, depth: 1 }] });
+  const r = solvePoint(p, 0, 0), low = settlementAt(r, 39.9).primary, back = settlementAt(r, 80).primary;
+  assert.ok(low > 0.05 && back > 0.5 * low && back < low);
+});
+
+test("soil that collapses does so when it is wetted, and never comes back", () => {
+  const l = { ...layerFrom("loess", 5), collapse: { on: true, strain: 6, at: 200, t: 2 } };
+  const r = solvePoint(complete({ template: "blank", waterTable: 20, layers: [l], loads: [loadFrom("rect", { B: 200, L: 200, q: 300 })] }), 0, 0);
+  const jump = settlementAt(r, 2).total - settlementAt(r, 1.99).total;
+  assert.ok(Math.abs(jump - 0.06 * 5) < 1e-3, `${jump}`);
+});
+
+test("sand tests: denser sand settles less, and clay or missing tests give a reason", () => {
+  const p = complete({ template: "sandtests" }), l = p.loads[4];
+  const a = empiricalAll(p, 50)[4];
+  assert.ok(a.cone.s > 0.005 && a.cone.s < 0.05 && a.spt.s > 0.005 && a.spt.s < 0.05);
+  const dense = { ...p, layers: p.layers.map((x) => ({ ...x, N: x.N * 2, qc: x.qc * 2 })) };
+  assert.ok(schmertmann(dense, l, 50).s < a.cone.s && burlandBurbidge(dense, l, 50).s < a.spt.s);
+  const clay = complete({ template: "building" });
+  assert.match(schmertmann(clay, clay.loads[0], 50).why, /clay/);
+  assert.match(burlandBurbidge(complete({ template: "blank", layers: [layerFrom("sand", 20)] }), loadFrom("pad"), 50).why, /N/);
+});
+
+test("sensitivity: widest first, stiffer soil settles less, more load settles more", () => {
+  const p = complete({ template: "foundation" }), { base, rows } = sensitivity(p, 0, 50);
+  assert.ok(rows.length > 4);
+  for (let i = 1; i < rows.length; i++) assert.ok(Math.abs(rows[i].high - rows[i].low) <= Math.abs(rows[i - 1].high - rows[i - 1].low) + 1e-12);
+  const load = rows.find((x) => /^Load/.test(x.name)), E = rows.find((x) => /^Stiffness/.test(x.name));
+  assert.ok(load.low < base && load.high > base && E.low > base && E.high < base);
 });
