@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from geopromax_app.app import SITE_KEY, create_app, is_public
-from geopromax_app.store import Store
+from geopromax_app.store import KEEP, Store
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -64,6 +64,21 @@ def test_project_round_trip_and_history(app):
     assert dup["name"] == "A (copy)"
     assert c.delete(f"/api/projects/{p['id']}").status_code == 200
     assert c.get(f"/api/projects/{p['id']}").status_code == 404
+
+
+def test_history_is_thinned_but_reaches_back(tmp_path, monkeypatch):
+    now = [1_000_000.0]
+    monkeypatch.setattr("geopromax_app.store.time.time", lambda: now[0])
+    st = Store(tmp_path)
+    pid = st.create("u", {"name": "0"})["id"]
+    for i in range(1, 1201):  # a save every six seconds for two hours
+        now[0] += 6
+        st.save("u", pid, {"name": str(i)})
+    saved = [v["saved"] for v in st.history("u", pid)]
+    assert len(saved) <= KEEP
+    assert saved[0] - saved[9] == 9 * 6  # the last ten are all there
+    assert saved[-1] == 1_000_000.0  # and so is where the work began
+    assert max(a - b for a, b in zip(saved[9:], saved[10:])) <= 2 * 600
 
 
 def test_people_see_only_their_own_projects(app):

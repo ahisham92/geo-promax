@@ -4,8 +4,8 @@ import assert from "node:assert/strict";
 
 import { runChecks } from "../geopromax_app/static/engine/verify.js";
 import { complete, checks, resultChecks, TEMPLATES, PRESET_KEYS, LOAD_TYPES, STRUCTURES, layerFrom, loadFrom, padGrid, describeLoad } from "../geopromax_app/static/engine/project.js";
-import { computePoint, solvePoint, settlementAt, settlementGrid, stressSection, timeCurve, stagesOf, timeFactor, foundationSummary, betweenFoundations, timeTo } from "../geopromax_app/static/engine/settlement.js";
-import { extents, outline, loadToRects, checkPoints, loadForce } from "../geopromax_app/static/engine/stress.js";
+import { computePoint, solvePoint, settlementAt, settlementGrid, stressSection, timeCurve, stagesOf, timeFactor, foundationSummary, betweenFoundations, timeTo, voidRatioChange } from "../geopromax_app/static/engine/settlement.js";
+import { extents, outline, loadToRects, checkPoints, loadForce, buildRects, deltaSigma } from "../geopromax_app/static/engine/stress.js";
 
 for (const c of runChecks()) {
   test(`${c.group}: ${c.name}`, () => {
@@ -405,4 +405,71 @@ test("piles: longer, wider and more piles carry more; driven beats bored in sand
   // the pile template is safe against its own limit
   const t = complete({ template: "piles" }), b = bearingAll(t)[0];
   assert.ok(b.pile && b.fos >= t.limits.fosPile, `${b.fos}`);
+});
+
+test("the verdict is accurate and the same whatever is asked at the query point", () => {
+  // a small pad inside a thick soft layer: the founding level cuts the layer
+  const p = complete({ template: "blank", waterTable: 1, layers: [layerFrom("softClay", 20), layerFrom("denseSand", 5)], loads: [loadFrom("pad", { B: 2, L: 2, P: 300, Df: 1 })] });
+  const exact = foundationSummary(p, 50, { subLayers: 1600 })[0].governing;
+  for (const query of [{ x: 0, y: 0 }, { x: 30, y: 0 }]) {
+    const got = foundationSummary({ ...p, query }, 50)[0].governing;
+    assert.ok(Math.abs(got / exact - 1) < 0.02, `${got} against ${exact}`);
+  }
+});
+
+test("heave governs when it is the larger movement", () => {
+  const p = complete({ template: "foundation", loads: [loadFrom("rect", { B: 20, L: 20, q: 20, Df: 5, net: true })] });
+  const [f] = foundationSummary(p, 50);
+  assert.ok(f.governing < 0 && f.governing === f.min);
+});
+
+test("a rigid strip's ends follow its own lean, not the lean across its width", () => {
+  const p = complete({ template: "foundation", loads: [loadFrom("rect", { x: 14, B: 20, L: 30, q: 150 }), loadFrom("strip", { L: 20 })] });
+  const f = foundationSummary(p, 50)[1];
+  // it leans across its 1.2 m width only, so the edges differ by about tilt × width
+  assert.ok(Math.abs(f.diff - f.tilt * 1.2) < 1e-3, `${f.diff} against ${f.tilt * 1.2}`);
+});
+
+test("a foundation built later is judged on what it settles from then on", () => {
+  const loads = [loadFrom("rect", { q: 100 }), loadFrom("pad", { x: 12, P: 300 })];
+  const both = foundationSummary(complete({ template: "foundation", loads }), 50)[1];
+  const later = foundationSummary(complete({ template: "foundation", loads: [loads[0], { ...loads[1], t0: 20 }] }), 50)[1];
+  assert.ok(later.governing > 0 && later.governing < both.governing);
+  assert.equal(foundationSummary(complete({ template: "foundation", loads: [loads[0], { ...loads[1], t0: 20 }] }), 10)[1].late, true);
+});
+
+test("stages of a fill stacked on each other are not a slope between foundations", () => {
+  const p = complete({ template: "drains" });
+  p.loads[1].x = 0.5;
+  assert.equal(betweenFoundations(p, foundationSummary(p, p.life)).a, null);
+});
+
+test("a turned rectangle is exact, and a tiny load far away does nothing to soft ground at the surface", () => {
+  const a = buildRects([loadFrom("rect", { B: 4, L: 6, q: 100, angle: 90 })]), b = buildRects([loadFrom("rect", { B: 6, L: 4, q: 100 })]);
+  assert.ok(Math.abs(deltaSigma(a, 1.3, 2.1, 2) - deltaSigma(b, 1.3, 2.1, 2)) < 1e-9);
+  assert.ok(voidRatioChange({ Cc: 0.8, Cr: 0.1 }, 0.3, 0.301, 0.3) < 0.002);
+});
+
+test("inputs that cannot be judged are critical, and clashes are said", () => {
+  const says = (loads, level, re) => assert.ok(checks(complete({ template: "blank", loads })).some((c) => c.level === level && re.test(c.text)), String(re));
+  says([loadFrom("rect", { t0: 60 })], "critical", /design life/);
+  says([loadFrom("pad"), loadFrom("pad", { x: 1 })], "warning", /overlap/);
+  says([loadFrom("pilegroup", { nPiles: 60, Lp: 5 })], "warning", /2\.5 pile diameters/);
+  const deep = complete({ template: "blank", loads: [loadFrom("rect", { Df: 30 })] });
+  assert.equal(bearingAll(deep)[0].checked, false);
+});
+
+test("a project file cannot carry anything but numbers in its number fields", () => {
+  const p = complete({ layers: [{ name: "x", thickness: "3", E: '"><img src=x>' }, null], loads: [{ type: "rect", q: "<b>", B: "4" }] });
+  assert.equal(p.layers.length, 1);
+  assert.equal(p.layers[0].thickness, 3);
+  assert.equal(p.layers[0].E, undefined);
+  assert.equal(p.loads[0].B, 4);
+  assert.equal(p.loads[0].q, 80);
+});
+
+test("decimal commas are read as decimals, and thousands as thousands", () => {
+  const read = (t) => readSafe([{ name: "t", rows: parseDelimited(t) }]).points;
+  assert.deepEqual(read("X;Y;Soil Pressure\nm;m;kN/m2\n0,5;0;-101,5\n1,5;0;-99,25"), [{ x: 0.5, y: 0, p: 101.5 }, { x: 1.5, y: 0, p: 99.25 }]);
+  assert.deepEqual(read("X\tY\tSoil Pressure\nm\tm\tkN/m2\n0.5\t0\t1,015\n1.5\t0\t1,250"), [{ x: 0.5, y: 0, p: 1015 }, { x: 1.5, y: 0, p: 1250 }]);
 });
